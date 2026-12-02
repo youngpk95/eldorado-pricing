@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import re
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -134,6 +135,28 @@ _OFFER_BLOCK_SECONDS = 600.0
 _offer_block_until: dict[str, float] = {}
 
 
+# Offer bị Eldorado từ chối 400 "Required attribute 'X' is not set":
+# offer_id -> (nghỉ tới mốc nào, tên attribute). Chỉ chặn dựa trên câu trả lời THẬT
+# của Eldorado, không đoán theo game: có game cần attribute (PoE: Orbs), có game
+# không có attribute nào (Diablo 4 gold) — từng bị tool chặn nhầm.
+_ATTR_REJECT_SECONDS = 1800.0
+_attr_rejected: dict[str, tuple[float, str]] = {}
+_REQUIRED_ATTR_RE = re.compile(r"Required attribute '(.+?)' is not set")
+
+
+def _note_attr_rejection(offer: OwnOffer, resp: httpx.Response) -> None:
+    if resp.status_code != 400 or not has_empty_attributes(offer):
+        return
+    match = _REQUIRED_ATTR_RE.search(resp.text or "")
+    if match:
+        until = time.time() + _ATTR_REJECT_SECONDS
+        _attr_rejected[offer.offer_id] = (until, match.group(1))
+        logger.warning(
+            "[attr] Offer %s bị từ chối vì thiếu attribute '%s' -> không gửi lại tới %s",
+            offer.offer_id, match.group(1), _hhmm(until),
+        )
+
+
 async def _override_via_post(
     client: EldoradoClient, offer: OwnOffer, new_price: Decimal, new_qty: int, new_min_qty: int,
 ) -> tuple[bool, str]:
@@ -147,6 +170,8 @@ async def _override_via_post(
         return False, f"POST ghi đè chưa gửi: {e}"
     except (MissingAttributesError, ImageError) as e:
         return False, f"POST ghi đè không gửi được: {e}"
+    if not link and lacks_required_attributes(offer):
+        return False, f"POST ghi đè thất bại: {missing_attr_note(offer)}"
     if not link:
         return False, f"POST ghi đè thất bại (status {status}){create_failure_hint(status)}"
     if not link.rstrip("/").endswith(offer.offer_id):
@@ -192,10 +217,16 @@ async def apply_update(
             "GIỮ NGUYÊN offer, sẽ tự thử lại sau mốc đó"
         ), None
     no_attrs = lacks_required_attributes(offer)
-    if no_attrs and not only_price_changed:
-        return False, MISSING_ATTR_NOTE, None
     details_payload = _build_details_payload(offer, new_price, new_qty, new_min_qty)
     price_only_payload = {"amount": float(new_price), "currency": "USD"}
+    if no_attrs and not only_price_changed:
+        # PUT /details chắc chắn 400, nhưng changePrice không cần attribute.
+        if not price_changed:
+            return False, missing_attr_note(offer), None
+        resp_price = await client.put(urls.change, price_only_payload)
+        if resp_price.status_code == 200:
+            return True, f"Đổi giá thành công (change price) — stock/minQty CHƯA cập nhật: {missing_attr_note(offer)}", None
+        return False, f"Đổi giá thất bại (status {resp_price.status_code}) — {missing_attr_note(offer)}", None
 
     responses: list[httpx.Response] = []
 
@@ -205,7 +236,7 @@ async def apply_update(
         if resp_price.status_code == 200:
             return True, "Đổi giá thành công (change price)", None
         if no_attrs:  # fallback PUT /details sẽ chắc chắn 400 vì thiếu attribute
-            return False, f"Đổi giá thất bại (status {resp_price.status_code}) — {MISSING_ATTR_NOTE}", None
+            return False, f"Đổi giá thất bại (status {resp_price.status_code}) — {missing_attr_note(offer)}", None
         # changePrice vừa bị 429 -> client đã bật tạm dừng ghi toàn cục: KHÔNG gửi thêm
         # PUT /details (chắc chắn vô ích, chỉ tốn thêm quota).
         fb_gated = _details_is_gated(offer)
@@ -216,6 +247,7 @@ async def apply_update(
             resp_full = await client.put(urls.update, details_payload)
             responses.append(resp_full)
             _record_details_result(fb_gated, resp_full)
+            _note_attr_rejection(offer, resp_full)
             if resp_full.status_code == 200:
                 return True, "Cập nhật thành công (fallback: update đầy đủ)", None
     else:
@@ -243,6 +275,7 @@ async def apply_update(
             resp_full = await client.put(urls.update, details_payload)
             responses.append(resp_full)
             _record_details_result(gated, resp_full)
+            _note_attr_rejection(offer, resp_full)
             if resp_full.status_code == 200:
                 return True, "Cập nhật thành công (đầy đủ: giá/stock/minQty)", None
         # User xác nhận 2026-11-14: khi trang sửa offer (update đầy đủ) bị 429
@@ -291,6 +324,9 @@ async def apply_update(
         new_link, create_status = await create_new_offer(
             client, offer, new_price, new_qty, new_min_qty, image_url=image_url
         )
+    except MissingAttributesError as e:
+        # Chặn TRƯỚC khi xoá gì -> offer cũ còn nguyên.
+        return False, f"429 khi đổi giá, KHÔNG tạo lại offer (offer cũ được giữ nguyên): {e}", None
     except CreateCooldownError as e:
         # Chặn TRƯỚC khi xoá gì -> offer cũ còn nguyên, chu kỳ sau thử đổi giá lại.
         return False, f"⏳ 429 khi đổi giá — KHÔNG xoá + tạo lại vì {e} (offer cũ được giữ nguyên)", None
@@ -307,24 +343,29 @@ async def apply_update(
 # (giữ đúng như bản gốc RequestEldo.create_new).
 DELETE_BEFORE_CREATE_TYPES = ("Currency", "TopUp", "GiftCard")
 
+def has_empty_attributes(offer: OwnOffer) -> bool:
+    """Không có attribute nào để gửi — với nhiều game đây là bình thường."""
+    return not _build_offer_attributes(offer.raw_offer.get("attributes", []))
+
+
 def lacks_required_attributes(offer: OwnOffer) -> bool:
-    """Chỉ Currency (loại đã bị 400 "Required attribute 'Orbs'"); TopUp/GiftCard
-    giữ hành vi cũ vì có thể hợp lệ khi không có attribute."""
-    return (offer.offer_type or offer.category) == "Currency" and not _build_offer_attributes(
-        offer.raw_offer.get("attributes", [])
+    """True CHỈ khi Eldorado vừa từ chối offer này vì thiếu attribute VÀ offer
+    vẫn chưa có attribute (khôi phục được thì gửi lại ngay)."""
+    entry = _attr_rejected.get(offer.offer_id)
+    return entry is not None and entry[0] > time.time() and has_empty_attributes(offer)
+
+
+def missing_attr_note(offer: OwnOffer) -> str:
+    until, name = _attr_rejected[offer.offer_id]
+    return (
+        f"Eldorado từ chối vì thiếu attribute '{name}' và tool không khôi phục được — tạm không gửi lại tới "
+        f"{_hhmm(until)}. Sửa: thêm &attribute_value_id=<id> (vd divine-orb) vào cuối Compare URL của dòng này."
     )
 
 
-MISSING_ATTR_NOTE = (
-    "❌ Offer không có attribute (vd Orbs) và tool không khôi phục được — KHÔNG gửi lệnh ghi vì chắc chắn bị 400. "
-    "Sửa: thêm &attribute_value_id=<id> (vd divine-orb) vào cuối Compare URL của dòng này."
-)
-
-
 class MissingAttributesError(Exception):
-    """Offer Currency/TopUp/GiftCard không có attribute nào (vd Orbs) để gửi —
-    Eldorado chắc chắn trả 400 "Required attribute ... is not set", nên KHÔNG
-    gửi (tránh spam lệnh ghi hỏng mỗi chu kỳ)."""
+    """Eldorado đã trả 400 "Required attribute ... is not set" cho offer này và
+    offer vẫn chưa có attribute — KHÔNG gửi lại (tránh spam lệnh ghi hỏng mỗi chu kỳ)."""
 
 
 class CreateCooldownError(Exception):
@@ -422,7 +463,7 @@ async def create_new_offer(
     # Đang bị chặn tạo offer -> dừng NGAY, trước khi xoá offer cũ (Currency
     # xoá trước rồi mới tạo — POST chắc chắn 429 thì sẽ mất trắng offer).
     if lacks_required_attributes(offer):  # kiểm TRƯỚC khi xoá offer cũ (Currency xoá trước rồi mới tạo)
-        raise MissingAttributesError(MISSING_ATTR_NOTE)
+        raise MissingAttributesError(missing_attr_note(offer))
     previous_slot = await _reserve_create_slot()
     otype = offer.offer_type or offer.category
     url_del = _delete_url_for_category(otype, offer.offer_id)
@@ -539,8 +580,8 @@ async def _post_new_offer(
     trade_env_id = offer.trade_environment_values[-1]["id"] if offer.trade_environment_values else None
     offer_attributes = _build_offer_attributes(offer.raw_offer.get("attributes", []))
     if lacks_required_attributes(offer):
-        logger.error("[create_new] Snapshot không có attribute (Orbs) -> KHÔNG gửi POST (chắc chắn 400)")
-        raise MissingAttributesError(MISSING_ATTR_NOTE)
+        logger.error("[create_new] Offer vẫn thiếu attribute Eldorado đòi -> KHÔNG gửi POST (chắc chắn 400)")
+        raise MissingAttributesError(missing_attr_note(offer))
 
     if otype in ("Currency", "TopUp", "GiftCard"):
         url = "https://www.eldorado.gg/api/predefinedOffers/"
@@ -584,6 +625,7 @@ async def _post_new_offer(
         return None, None
 
     resp = await client.post(url, payload)
+    _note_attr_rejection(offer, resp)
     if resp.status_code not in (200, 201):
         logger.error("[create_new] Tạo offer mới thất bại: %s %s", resp.status_code, resp.text[:200])
         if resp.status_code == 429:

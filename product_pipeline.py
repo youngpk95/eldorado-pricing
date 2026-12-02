@@ -376,11 +376,13 @@ async def _compute_target(
 
 
 async def _heal_missing_attributes(row: ProductRow, cfg: "RowConfig", offer: OwnOffer) -> None:
-    """GET offer sống nhưng `attributes` rỗng (Currency/TopUp/GiftCard) -> lấy
-    lại từ snapshot cũ / Compare URL TRƯỚC khi lưu snapshot mới (nếu không,
+    """`attributes` rỗng ở Currency, hoặc ở bất kỳ loại offer nào Eldorado vừa
+    từ chối vì thiếu attribute -> lấy lại từ snapshot cũ / Compare URL TRƯỚC khi lưu snapshot mới (nếu không,
     snapshot tốt bị ghi đè bằng bản rỗng) và trước PUT/POST (xem
     offer_cache.recover_attributes). Sửa tại chỗ `offer`."""
-    if not writer.lacks_required_attributes(offer):
+    if not writer.has_empty_attributes(offer):
+        return
+    if (offer.offer_type or offer.category) != "Currency" and not writer.lacks_required_attributes(offer):
         return
     sheet_value = (parse_qs(urlparse(cfg.compare_url).query).get("attribute_value_id") or [None])[0]
     found = await asyncio.to_thread(
@@ -388,7 +390,8 @@ async def _heal_missing_attributes(row: ProductRow, cfg: "RowConfig", offer: Own
         offer.offer_type or offer.category, offer.game_id, offer.category, sheet_value
     )
     if found is None:
-        logger.error("[heal] Dòng %s: offer %s không có attribute và không khôi phục được", row.index, offer.offer_id)
+        # Bình thường với game không có attribute (vd Diablo 4 gold) -> chỉ info.
+        logger.info("[heal] Dòng %s: offer %s không có attribute để khôi phục", row.index, offer.offer_id)
         return
     attrs, source = found
     offer.raw_offer["attributes"] = attrs
@@ -443,6 +446,7 @@ async def _recover_missing_offer(
         )
         return
 
+    await _heal_missing_attributes(row, cfg, snapshot_offer)
     new_price, new_stock, new_min_qty, note_lines = await _compute_target(cfg, snapshot_offer, client)
 
     if config.DRY_RUN:

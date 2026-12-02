@@ -609,41 +609,190 @@ async def test_currency_recreate_waits_between_delete_and_create(monkeypatch):
 
 
 
-@pytest.mark.asyncio
-async def test_currency_without_attributes_sends_no_full_update_but_price_only_still_works():
+# ---------------------------------------------------------------------------
+# Offer không có attribute: để Eldorado quyết định, không đoán theo game
+# (bug thật: Gold Diablo 4 vốn KHÔNG có attribute nhưng bị tool tự chặn)
+# ---------------------------------------------------------------------------
+# Body 400 thật lấy từ log 2026-11-17.
+ATTR_400_BODY = """{"code":400,"messages":["Required attribute 'Orbs' is not set."],"correlationId":null}"""
+
+
+def make_no_attr_offer() -> OwnOffer:
     offer = make_offer()
     offer.raw_offer["attributes"] = []
-    client = AsyncMock()
-    client.put.return_value = FakeResponse(200)
+    return offer
 
-    ok, msg, _ = await apply_update(
+
+async def full_update(client, offer):
+    """Đổi cả giá lẫn minQty -> buộc đi đường PUT /details."""
+    return await apply_update(
         client, offer, make_urls(), Decimal("0.00145"), 999999, 700,
         price_changed=True, only_price_changed=False, allow_create_new=True, create_new_enabled=True,
     )
-    assert ok is False and "attribute" in msg
-    client.put.assert_not_called()
 
-    ok, _, _ = await apply_update(
-        client, offer, make_urls(), Decimal("0.00145"), offer.quantity, offer.min_quantity,
-        price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
-    )
-    assert ok is True
+
+@pytest.fixture
+def no_details_gate(monkeypatch):
+    monkeypatch.setattr(writer.config, "DETAILS_MIN_INTERVAL_SECONDS", 0)
 
 
 @pytest.mark.asyncio
-async def test_no_attributes_price_only_failure_does_not_fall_back_to_full_put_or_delete():
-    offer = make_offer()
-    offer.raw_offer["attributes"] = []
+async def test_offer_without_attributes_is_sent_when_eldorado_never_rejected_it(no_details_gate):
     client = AsyncMock()
-    client.put.return_value = FakeResponse(429)
+    client.put.return_value = FakeResponse(200)
 
-    ok, msg, link = await apply_update(
+    ok, _, _ = await full_update(client, make_no_attr_offer())
+
+    assert ok is True
+    url, payload = client.put.call_args.args
+    assert url == "https://api/update"
+    assert payload["augmentedGame"]["offerAttributes"] == []
+
+
+@pytest.mark.asyncio
+async def test_required_attribute_400_stops_further_full_updates(no_details_gate):
+    client = AsyncMock()
+    client.put.return_value = FakeResponse(400, text=ATTR_400_BODY)
+
+    ok, msg, _ = await full_update(client, make_no_attr_offer())
+    assert ok is False and "Orbs" in msg
+
+    client.reset_mock()
+    client.put.return_value = FakeResponse(200)
+    ok, msg, link = await full_update(client, make_no_attr_offer())
+    # Giá vẫn đổi được qua changePrice, chỉ stock/minQty phải chờ
+    assert ok is True and link is None
+    assert [c.args[0] for c in client.put.call_args_list] == ["https://api/change"]
+    assert "CHƯA cập nhật" in msg and "Orbs" in msg and "attribute_value_id" in msg
+    client.post.assert_not_called()
+    client.delete.assert_not_called()
+
+    # Giá không đổi -> không gửi gì
+    client.reset_mock()
+    ok, msg, _ = await apply_update(
+        client, make_no_attr_offer(), make_urls(), Decimal("0.0016"), 999999, 700,
+        price_changed=False, only_price_changed=False, allow_create_new=True, create_new_enabled=True,
+    )
+    assert ok is False and "Orbs" in msg
+    assert not msg.startswith("❌")  # pipeline tự thêm ❌, tránh "❌ ❌"
+    client.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rejected_offer_can_still_change_price_only_without_full_put_fallback(no_details_gate):
+    client = AsyncMock()
+    client.put.return_value = FakeResponse(400, text=ATTR_400_BODY)
+    offer = make_no_attr_offer()
+    await full_update(client, offer)
+
+    client.reset_mock()
+    client.put.return_value = FakeResponse(429)
+    ok, _, link = await apply_update(
         client, offer, make_urls(), Decimal("0.00145"), offer.quantity, offer.min_quantity,
         price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
     )
-    assert ok is False and link is None and client.put.call_count == 1
+    assert ok is False and link is None
+    assert [c.args[0] for c in client.put.call_args_list] == ["https://api/change"]
+    client.post.assert_not_called()
+    client.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rejected_offer_is_sent_again_as_soon_as_it_has_attributes(no_details_gate):
+    client = AsyncMock()
+    client.put.return_value = FakeResponse(400, text=ATTR_400_BODY)
+    await full_update(client, make_no_attr_offer())
+
+    client.reset_mock()
+    client.put.return_value = FakeResponse(200)
+    ok, _, _ = await full_update(client, make_offer())  # cùng id, đã khôi phục attribute
+    assert ok is True and client.put.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_attribute_rejection_expires(no_details_gate, monkeypatch):
+    client = AsyncMock()
+    client.put.return_value = FakeResponse(400, text=ATTR_400_BODY)
+    await full_update(client, make_no_attr_offer())
+
+    later = writer.time.time() + 3600
+    monkeypatch.setattr(writer.time, "time", lambda: later)
+    client.reset_mock()
+    client.put.return_value = FakeResponse(200)
+    ok, _, _ = await full_update(client, make_no_attr_offer())
+    assert ok is True and client.put.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_unrelated_400_does_not_block_offer(no_details_gate):
+    client = AsyncMock()
+    client.put.return_value = FakeResponse(400, text='{"code":400,"messages":["Invalid offer unit price"]}')
+    await full_update(client, make_no_attr_offer())
+    await full_update(client, make_no_attr_offer())
+    assert client.put.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_post_required_attribute_400_blocks_next_recreate():
+    import offer_cache
+    client = AsyncMock()
+    client.post.return_value = FakeResponse(400, text=ATTR_400_BODY)
+
+    link, status = await writer.recreate_offer_from_snapshot(client, make_no_attr_offer(), Decimal("1"), 10, 1)
+    assert link is None and status == 400
+
+    offer_cache.set_last_create_at(0.0)
+    client.reset_mock()
+    with pytest.raises(writer.MissingAttributesError, match="Orbs"):
+        await writer.recreate_offer_from_snapshot(client, make_no_attr_offer(), Decimal("1"), 10, 1)
+    client.post.assert_not_called()
+    assert offer_cache.get_last_create_at() == 0.0  # không chiếm lượt tạo của dòng khác
+
+
+@pytest.mark.asyncio
+async def test_item_missing_attribute_during_429_recreate_keeps_old_offer(no_details_gate):
+    client = AsyncMock()
+    client.put.side_effect = [FakeResponse(429), FakeResponse(400, text=ATTR_400_BODY)]
+
+    ok, msg, link = await apply_update(
+        client, make_item_offer(), make_urls(), Decimal("1.5"), 10, 1,
+        price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
+    )
+
+    assert ok is False and link is None and "Orbs" in msg
     client.delete.assert_not_called()
     client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_post_override_missing_attribute_400_names_the_attribute(no_details_gate):
+    client = AsyncMock()
+    client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
+    client.post.return_value = FakeResponse(400, text=ATTR_400_BODY)
+
+    ok, msg, _ = await full_update(client, make_no_attr_offer())
+
+    assert ok is False and "Orbs" in msg
+
+
+@pytest.mark.asyncio
+async def test_rejected_non_currency_offer_is_healed_from_compare_url(monkeypatch):
+    import product_pipeline
+    from models import ProductRow
+
+    offer = make_no_attr_offer()
+    offer.offer_type = offer.category = "TopUp"
+    attrs = [{"id": "a", "type": "Select", "values": [{"id": "v"}]}]
+    monkeypatch.setattr(product_pipeline.offer_cache, "recover_attributes", lambda *a: (attrs, "test"))
+    row = ProductRow(index=0, raw={"COMPARE_URL": "https://x/y?attribute_value_id=v", "OWN_LISTING_URL": "u"})
+    cfg = product_pipeline.RowConfig(row)
+
+    await product_pipeline._heal_missing_attributes(row, cfg, offer)
+    assert offer.raw_offer["attributes"] == []  # chưa bị từ chối -> không đụng
+
+    writer._note_attr_rejection(offer, FakeResponse(400, text=ATTR_400_BODY))
+    await product_pipeline._heal_missing_attributes(row, cfg, offer)
+    assert offer.raw_offer["attributes"] == attrs
 
 
 def test_build_offer_attributes_uses_web_format_values_string_list():
