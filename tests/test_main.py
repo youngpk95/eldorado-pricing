@@ -1,6 +1,5 @@
-"""Test cho main._compute_loop_delay — Relax là cấu hình cho CẢ VÒNG CHẠY
-(không phải riêng 1 sản phẩm); khi nhiều sản phẩm đang bật có số khác nhau,
-phải lấy số LỚN NHẤT (xác nhận trực tiếp với user 2026-09-13). Cũng test
+"""Test lịch Relax RIÊNG từng sản phẩm (main._select_due_rows/_compute_sleep;
+trước đây là MAX chung cho cả vòng, đổi theo yêu cầu user 2026-12-07). Cũng test
 main._check_and_apply_update (tự cập nhật từ GitHub) — đặc biệt việc KHÔNG
 được nuốt lỗi im lặng nếu os.execv thất bại SAU KHI client đã bị đóng (bug đã
 bị agent review phát hiện: trước đây except bọc luôn cả bước execv, khiến
@@ -16,41 +15,70 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config  # noqa: E402
 import main  # noqa: E402
 import updater  # noqa: E402
-from main import _check_and_apply_update, _compute_loop_delay  # noqa: E402
+from main import (  # noqa: E402
+    _check_and_apply_update,
+    _compute_sleep,
+    _relax_for,
+    _row_key,
+    _select_due_rows,
+)
 from models import ProductRow  # noqa: E402
 
 
 def _row(index: int, enabled: str, relax: str) -> ProductRow:
     raw = {
         "ENABLED": enabled,
-        "OWN_LISTING_URL": "https://www.eldorado.gg/dashboard/offers/Currency/edit/abc",
+        "OWN_LISTING_URL": f"https://www.eldorado.gg/dashboard/offers/Currency/edit/abc{index}",
         "COMPARE_URL": "https://www.eldorado.gg/some-game/i/1",
         "RELAX_SECONDS": relax,
     }
     return ProductRow(index=index, raw=raw)
 
 
-def test_uses_default_when_no_row_has_relax_set(monkeypatch):
+def test_relax_for_uses_own_value_or_default(monkeypatch):
     monkeypatch.setattr(config, "LOOP_DELAY_SECONDS", 30)
-    rows = [_row(0, "TRUE", "")]
-    assert _compute_loop_delay(rows) == 30
+    assert _relax_for(_row(0, "TRUE", "180")) == 180
+    assert _relax_for(_row(1, "TRUE", "")) == 30
 
 
-def test_uses_max_relax_among_enabled_rows():
-    rows = [_row(0, "TRUE", "60"), _row(1, "TRUE", "120"), _row(2, "TRUE", "10")]
-    assert _compute_loop_delay(rows) == 120
+def test_new_rows_are_due_immediately():
+    rows = [_row(0, "TRUE", "180"), _row(1, "TRUE", "360")]
+    assert _select_due_rows(rows, {}, now=1000.0) == rows
 
 
-def test_ignores_relax_from_disabled_rows():
-    rows = [_row(0, "TRUE", "60"), _row(1, "FALSE", "9999")]
-    assert _compute_loop_delay(rows) == 60
+def test_each_row_follows_its_own_relax():
+    rows = [_row(0, "TRUE", "180"), _row(1, "TRUE", "360")]
+    # Cả hai vừa chạy xong tại t=1000
+    next_due = {_row_key(rows[0]): 1180.0, _row_key(rows[1]): 1360.0}
+    assert _select_due_rows(rows, next_due, now=1100.0) == []
+    # t=1200: chỉ dòng 180s tới hạn, dòng 360s vẫn nghỉ (không bị kéo theo MAX)
+    assert _select_due_rows(rows, next_due, now=1200.0) == [rows[0]]
+    assert _select_due_rows(rows, next_due, now=1400.0) == rows
 
 
-def test_ignores_relax_from_rows_missing_required_links(monkeypatch):
+def test_sleep_is_time_to_nearest_due_row():
+    rows = [_row(0, "TRUE", "180"), _row(1, "TRUE", "360")]
+    next_due = {_row_key(rows[0]): 1180.0, _row_key(rows[1]): 1360.0}
+    assert _compute_sleep(rows, next_due, now=1000.0) == 180.0
+    # đã quá hạn -> không dưới MIN_TICK_SECONDS
+    assert _compute_sleep(rows, next_due, now=5000.0) == main.MIN_TICK_SECONDS
+
+
+def test_disabled_rows_are_skipped_and_ignored_for_sleep(monkeypatch):
+    monkeypatch.setattr(config, "LOOP_DELAY_SECONDS", 30)
+    rows = [_row(0, "TRUE", "60"), _row(1, "FALSE", "5")]
+    next_due = {_row_key(rows[0]): 1060.0, _row_key(rows[1]): 1005.0}
+    assert _select_due_rows(rows, next_due, now=2000.0) == [rows[0]]
+    assert _row_key(rows[1]) not in next_due  # dọn dòng không còn bật
+    assert _compute_sleep(rows, next_due, now=1000.0) == 60.0
+
+
+def test_rows_missing_required_links_are_not_due(monkeypatch):
     monkeypatch.setattr(config, "LOOP_DELAY_SECONDS", 30)
     # ENABLED tích nhưng thiếu link -> cfg.enabled=False (xem RowConfig.enabled)
     broken = ProductRow(index=0, raw={"ENABLED": "TRUE", "OWN_LISTING_URL": "", "COMPARE_URL": "", "RELAX_SECONDS": "999"})
-    assert _compute_loop_delay([broken]) == 30
+    assert _select_due_rows([broken], {}, now=1000.0) == []
+    assert _compute_sleep([broken], {}, now=1000.0) == 30
 
 
 class _FakeSheetsExternalCells:

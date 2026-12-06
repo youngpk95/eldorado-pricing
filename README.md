@@ -174,11 +174,10 @@ của offer cũ). Cần thêm header `Image URL` vào sheet thật trước khi 
 mới (xem `SheetsClient.add_header_column`). Chưa hỗ trợ file Drive riêng tư
 chỉ share cho service account.
 
-**Lưu ý về `Relax (seconds)`:** đây là cấu hình cho CẢ VÒNG CHẠY (nghỉ sau
-khi xong HẾT sản phẩm đang bật), không phải riêng 1 sản phẩm — nếu nhiều
-sản phẩm đang bật có số khác nhau, tool tự lấy số LỚN NHẤT
-(`main._compute_loop_delay`). Để trống ở mọi dòng thì dùng mặc định
-`LOOP_DELAY_SECONDS` trong `.env`.
+**Lưu ý về `Relax (seconds)`:** áp dụng RIÊNG cho từng sản phẩm — mỗi sản
+phẩm xử lý xong thì nghỉ đúng số giây của dòng đó rồi mới chạy lại (ví dụ
+180s và 360s chạy lịch riêng, không kéo nhau). Để trống thì dùng mặc định
+`LOOP_DELAY_SECONDS` trong `.env` (xem `main._select_due_rows`).
 
 **Đã bỏ (theo yêu cầu 2026-09-13, không dùng tới hiện tại):** lọc đối thủ
 theo thời gian giao hàng (`Max Guaranteed/Average Delivery`), và toàn bộ

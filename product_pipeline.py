@@ -270,9 +270,9 @@ class RowConfig:
 
     @property
     def relax_seconds(self) -> int | None:
-        """Cấu hình cho CẢ VÒNG CHẠY (nghỉ sau khi xong hết sản phẩm), không
-        phải riêng dòng này — xem main.py nơi tổng hợp giá trị lớn nhất giữa
-        mọi sản phẩm đang bật. None nếu để trống (dùng mặc định .env)."""
+        """Số giây nghỉ RIÊNG của dòng này sau khi xử lý xong, trước lần chạy
+        kế tiếp của chính nó — xem main._relax_for / _select_due_rows. None
+        nếu để trống (dùng mặc định LOOP_DELAY_SECONDS trong .env)."""
         v = self.row.get("RELAX_SECONDS")
         return _to_int(v, None) if v else None
 

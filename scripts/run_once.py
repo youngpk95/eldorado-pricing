@@ -33,7 +33,7 @@ async def main() -> None:
     client = EldoradoClient(build_auth(BASE_HEADERS["User-Agent"]))
     semaphore = asyncio.Semaphore(config.CONCURRENCY_LIMIT)
     try:
-        await run_one_cycle(sheets, client, semaphore)
+        await run_one_cycle(sheets, client, semaphore, {})
     finally:
         await client.aclose()
     logging.info("Xong. Xem kết quả trong cột Status/Updated At/New Link trên sheet.")

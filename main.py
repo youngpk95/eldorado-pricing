@@ -49,17 +49,42 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _compute_loop_delay(rows: list[ProductRow]) -> float:
-    """Relax (giây nghỉ sau khi xong CẢ vòng) là cấu hình chung cho toàn bộ
-    vòng chạy, đọc từ cột RELAX_SECONDS — nếu nhiều sản phẩm đang bật có số
-    khác nhau, lấy số LỚN NHẤT (an toàn hơn, không sản phẩm nào bị chạy dày
-    hơn ý muốn). Để trống hết thì dùng mặc định config.LOOP_DELAY_SECONDS."""
-    relax_values = [
-        cfg.relax_seconds
-        for cfg in (RowConfig(r) for r in rows)
-        if cfg.enabled and cfg.relax_seconds is not None
-    ]
-    return max(relax_values) if relax_values else config.LOOP_DELAY_SECONDS
+# Sàn thời gian ngủ giữa 2 lần đọc sheet — tránh đọc sheet dồn dập khi có
+# dòng sắp tới hạn ngay.
+MIN_TICK_SECONDS = 1.0
+
+
+def _row_key(row: ProductRow) -> str:
+    """Khoá nhận diện 1 sản phẩm giữa các chu kỳ: link offer của mình (không
+    đổi khi người dùng chèn/xoá dòng), fallback theo số thứ tự dòng."""
+    url = (row.get("OWN_LISTING_URL") or "").strip()
+    return url or f"row:{row.index}"
+
+
+def _relax_for(row: ProductRow) -> float:
+    """Relax RIÊNG của dòng này (cột RELAX_SECONDS); để trống thì dùng mặc
+    định config.LOOP_DELAY_SECONDS."""
+    relax = RowConfig(row).relax_seconds
+    return float(relax) if relax is not None else config.LOOP_DELAY_SECONDS
+
+
+def _select_due_rows(rows: list[ProductRow], next_due: dict[str, float], now: float) -> list[ProductRow]:
+    """Các dòng đang bật VÀ đã tới hạn chạy (chưa từng chạy = chạy ngay).
+    Dọn khỏi next_due các dòng không còn bật/không còn tồn tại."""
+    enabled_keys = {_row_key(r) for r in rows if RowConfig(r).enabled}
+    for key in list(next_due):
+        if key not in enabled_keys:
+            del next_due[key]
+    return [r for r in rows if RowConfig(r).enabled and now >= next_due.get(_row_key(r), 0.0)]
+
+
+def _compute_sleep(rows: list[ProductRow], next_due: dict[str, float], now: float) -> float:
+    """Thời gian ngủ tới hạn chạy GẦN NHẤT trong các dòng đang bật, không
+    dưới MIN_TICK_SECONDS. Không có dòng nào bật thì dùng LOOP_DELAY_SECONDS."""
+    dues = [next_due[k] for k in (_row_key(r) for r in rows if RowConfig(r).enabled) if k in next_due]
+    if not dues:
+        return max(MIN_TICK_SECONDS, config.LOOP_DELAY_SECONDS)
+    return max(MIN_TICK_SECONDS, min(dues) - now)
 
 
 VERSION_STATUS_STARTUP = "Mới khởi động, chưa kiểm tra cập nhật"
@@ -111,20 +136,34 @@ def _resolve_external_cells(sheets: SheetsClient, raw_rows: list[dict[str, str]]
             raw_rows[i][resolved_key] = value
 
 
-async def run_one_cycle(sheets: SheetsClient, client: EldoradoClient, semaphore: asyncio.Semaphore) -> float:
+async def run_one_cycle(
+    sheets: SheetsClient,
+    client: EldoradoClient,
+    semaphore: asyncio.Semaphore,
+    next_due: dict[str, float],
+) -> float:
+    """Đọc sheet, chỉ xử lý các sản phẩm đã tới hạn (mỗi sản phẩm có Relax
+    riêng), rồi trả về số giây ngủ tới hạn gần nhất. next_due (key -> mốc
+    thời gian loop.time()) do main() giữ giữa các chu kỳ."""
+    loop = asyncio.get_event_loop()
     raw_rows = await asyncio.to_thread(sheets.read_config_rows)
     await asyncio.to_thread(_resolve_external_cells, sheets, raw_rows)
     rows = [ProductRow(index=i, raw=raw) for i, raw in enumerate(raw_rows)]
-    logger.info("Có %d sản phẩm trong sheet.", len(rows))
+    due_rows = _select_due_rows(rows, next_due, loop.time())
+    logger.info("Có %d sản phẩm trong sheet, %d tới hạn chạy.", len(rows), len(due_rows))
 
     async def guarded(row: ProductRow) -> None:
         async with semaphore:
-            await process_product(row, sheets, client)
-            if config.PRODUCT_DELAY_SECONDS > 0:
-                await asyncio.sleep(config.PRODUCT_DELAY_SECONDS)
+            try:
+                await process_product(row, sheets, client)
+                if config.PRODUCT_DELAY_SECONDS > 0:
+                    await asyncio.sleep(config.PRODUCT_DELAY_SECONDS)
+            finally:
+                # Relax tính từ lúc dòng này XONG (kể cả khi lỗi, tránh chạy dồn).
+                next_due[_row_key(row)] = loop.time() + _relax_for(row)
 
-    await asyncio.gather(*(guarded(row) for row in rows))
-    return _compute_loop_delay(rows)
+    await asyncio.gather(*(guarded(row) for row in due_rows))
+    return _compute_sleep(rows, next_due, loop.time())
 
 
 def _log_version(status: str) -> tuple[str, str]:
@@ -229,6 +268,7 @@ async def main() -> None:
     client = EldoradoClient(build_auth(BASE_HEADERS["User-Agent"]))
     semaphore = asyncio.Semaphore(config.CONCURRENCY_LIMIT)
     last_update_check = 0.0
+    next_due: dict[str, float] = {}
     await asyncio.to_thread(_write_version_status, sheets, VERSION_STATUS_STARTUP)
 
     try:
@@ -236,11 +276,11 @@ async def main() -> None:
             started = asyncio.get_event_loop().time()
             loop_delay = config.LOOP_DELAY_SECONDS
             try:
-                loop_delay = await run_one_cycle(sheets, client, semaphore)
+                loop_delay = await run_one_cycle(sheets, client, semaphore, next_due)
             except Exception:
                 logger.exception("Lỗi ở 1 chu kỳ chạy — bỏ qua, thử lại chu kỳ sau.")
             elapsed = asyncio.get_event_loop().time() - started
-            logger.info("Hoàn tất 1 chu kỳ trong %.1fs. Nghỉ %ss... | %s", elapsed, loop_delay, write_stats.summary())
+            logger.info("Hoàn tất 1 chu kỳ trong %.1fs. Nghỉ %.1fs... | %s", elapsed, loop_delay, write_stats.summary())
 
             now = asyncio.get_event_loop().time()
             if now - last_update_check >= config.UPDATE_CHECK_INTERVAL_SECONDS:
