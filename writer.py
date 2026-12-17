@@ -294,6 +294,10 @@ async def apply_update(
     is_429 = any(r.status_code == 429 for r in responses)
     status_summary = ", ".join(f"{r.status_code}" for r in responses)
     otype = offer.offer_type or offer.category
+    if is_429 and otype == "Currency":
+        # KHÔNG POST ghi đè: hành vi "POST trùng dữ liệu -> ghi đè cùng id" chỉ được
+        # kiểm chứng trên route cũ; trên currency-management có thể tạo offer trùng.
+        return False, f"⏳ 429 ({status_summary}) — Eldorado đang chặn ghi. GIỮ NGUYÊN offer, chu kỳ sau thử lại", None
     if is_429 and otype in DELETE_BEFORE_CREATE_TYPES and not no_attrs:
         # Đường thứ 3: POST ghi đè (không xoá) — chỉ khi edit/changePrice đều 429.
         ok, msg = await _override_via_post(client, offer, new_price, new_qty, new_min_qty)
@@ -438,7 +442,9 @@ def create_failure_hint(status: int | None) -> str:
 
 
 def _delete_url_for_category(otype: str, offer_id: str) -> str:
-    if otype in ("Currency", "TopUp", "GiftCard"):
+    if otype == "Currency":
+        return f"https://www.eldorado.gg/api/v1/currency-management/me/offers/{offer_id}"
+    if otype in ("TopUp", "GiftCard"):
         return f"https://www.eldorado.gg/api/predefinedOffersUser/me/{offer_id}"
     if otype == "CustomItem":
         return f"https://www.eldorado.gg/api/v1/item-management/me/offers/{offer_id}"
@@ -584,7 +590,10 @@ async def _post_new_offer(
         raise MissingAttributesError(missing_attr_note(offer))
 
     if otype in ("Currency", "TopUp", "GiftCard"):
-        url = "https://www.eldorado.gg/api/predefinedOffers/"
+        url = (
+            "https://www.eldorado.gg/api/v1/currency-management/me/offers" if otype == "Currency"
+            else "https://www.eldorado.gg/api/predefinedOffers/"
+        )
         payload = {
             "details": details,
             "augmentedGame": {

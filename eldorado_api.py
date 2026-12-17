@@ -33,6 +33,15 @@ URLS = {
         "update": API_BASE + "/predefinedOffers/{id}/details",
         "change": API_BASE + "/predefinedOffersUser/me/{id}/changePrice",
     },
+    # 2026-12-17: Eldorado trả 400 "Currency operations from
+    # predefined-offer-management routes are not allowed" cho lệnh GHI offer
+    # Currency. Route mới lấy từ bundle JS của web Eldorado. Đọc chi tiết offer
+    # (`detail`) vẫn chạy trên route cũ. TopUp/GiftCard vẫn dùng "predefined".
+    "currency": {
+        "detail": API_BASE + "/predefinedOffers/{id}",
+        "update": API_BASE + "/v1/currency-management/me/offers/{id}",
+        "change": API_BASE + "/v1/currency-management/me/offers/{id}/change-price",
+    },
     "custom_item": {
         "detail": API_BASE + "/v1/item-management/offers/{id}",
         "update": API_BASE + "/v1/item-management/me/offers/item/{id}/details",
@@ -100,7 +109,7 @@ def parse_offer_link(product_url: str) -> tuple[str, str]:
 def get_api_urls(offer_id: str, offer_type: str) -> OfferUrls:
     otype = _normalize_offer_type(offer_type)
     if otype in ("Currency", "TopUp", "GiftCard"):
-        tmpl = URLS["predefined"]
+        tmpl = URLS["currency" if otype == "Currency" else "predefined"]
         return OfferUrls(
             detail=tmpl["detail"].format(id=offer_id),
             compare="",  # build riêng từ sheet link, xem build_compare_url()

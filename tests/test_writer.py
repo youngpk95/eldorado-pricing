@@ -46,6 +46,13 @@ def make_offer() -> OwnOffer:
     )
 
 
+def make_topup_offer() -> OwnOffer:
+    """POST ghi đè chỉ còn áp dụng cho TopUp/GiftCard (Currency đã sang route mới)."""
+    offer = make_offer()
+    offer.offer_type = offer.category = "TopUp"
+    return offer
+
+
 def make_urls() -> OfferUrls:
     return OfferUrls(detail="d", compare="c", update="https://api/update", change="https://api/change")
 
@@ -67,14 +74,14 @@ async def test_normal_price_change_succeeds_without_touching_create():
 
 
 @pytest.mark.asyncio
-async def test_currency_429_on_edit_and_change_price_falls_back_to_post_override_without_deleting():
+async def test_topup_429_on_edit_and_change_price_falls_back_to_post_override_without_deleting():
     """Cả edit và changePrice 429 -> POST ghi đè (cùng id), KHÔNG xoá offer."""
     client = AsyncMock()
     client.put.side_effect = [FakeResponse(429, text="Whoa! Calm down, cowboy!"), FakeResponse(429)]
     client.post.return_value = FakeResponse(201, _json={"id": "old-id-123"})
 
     success, message, link = await apply_update(
-        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        client, make_topup_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
         price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=False,
     )
 
@@ -84,13 +91,13 @@ async def test_currency_429_on_edit_and_change_price_falls_back_to_post_override
 
 
 @pytest.mark.asyncio
-async def test_currency_all_three_paths_429_keeps_offer_and_rests_that_offer():
+async def test_topup_all_three_paths_429_keeps_offer_and_rests_that_offer():
     client = AsyncMock()
     client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
     client.post.return_value = FakeResponse(429, text="Whoa! Calm down, cowboy!")
 
     success, message, link = await apply_update(
-        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        client, make_topup_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
         price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
     )
     assert success is False and link is None and "GIỮ NGUYÊN" in message
@@ -99,7 +106,7 @@ async def test_currency_all_three_paths_429_keeps_offer_and_rests_that_offer():
     # Offer đó nghỉ riêng: lần gọi kế KHÔNG gửi thêm lệnh nào.
     client.reset_mock()
     success, message, _ = await apply_update(
-        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        client, make_topup_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
         price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
     )
     assert success is False and "nghỉ tới" in message
@@ -113,7 +120,7 @@ async def test_post_override_returning_different_id_is_reported_not_success():
     client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
     client.post.return_value = FakeResponse(201, _json={"id": "some-other-id"})
     success, message, link = await apply_update(
-        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        client, make_topup_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
         price_changed=True, only_price_changed=True, allow_create_new=True, create_new_enabled=True,
     )
     assert success is False and "offer MỚI" in message
@@ -770,7 +777,9 @@ async def test_post_override_missing_attribute_400_names_the_attribute(no_detail
     client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
     client.post.return_value = FakeResponse(400, text=ATTR_400_BODY)
 
-    ok, msg, _ = await full_update(client, make_no_attr_offer())
+    offer = make_no_attr_offer()
+    offer.offer_type = offer.category = "TopUp"
+    ok, msg, _ = await full_update(client, offer)
 
     assert ok is False and "Orbs" in msg
 
@@ -808,3 +817,61 @@ def test_build_offer_attributes_uses_web_format_values_string_list():
     assert _build_offer_attributes(two) == [{"id": "x", "type": "Select", "values": ["a", "b"]}]
     assert _build_offer_attributes([{"id": "x", "type": "Select", "values": []}]) == []
     assert _build_offer_attributes([{"id": "n", "type": "Numeric", "value": 5}]) == [{"id": "n", "type": "Numeric", "value": 5}]
+
+# --- 2026-12-17: offer Currency ghi qua /api/v1/currency-management ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only_price_changed", [True, False])
+async def test_currency_429_never_posts_or_deletes(no_details_gate, only_price_changed):
+    client = AsyncMock()
+    client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
+
+    ok, msg, link = await apply_update(
+        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        price_changed=True, only_price_changed=only_price_changed, allow_create_new=True, create_new_enabled=True,
+    )
+
+    assert ok is False and link is None and "GIỮ NGUYÊN" in msg
+    client.post.assert_not_called()
+    client.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_currency_429_keeps_offer_even_when_recreate_is_disabled(no_details_gate):
+    client = AsyncMock()
+    client.put.side_effect = [FakeResponse(429), FakeResponse(429)]
+
+    ok, msg, _ = await apply_update(
+        client, make_offer(), make_urls(), Decimal("0.00145"), 999999, 69,
+        price_changed=True, only_price_changed=True, allow_create_new=False, create_new_enabled=False,
+    )
+
+    assert ok is False and "GIỮ NGUYÊN" in msg
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("otype, expected", [
+    ("Currency", "https://www.eldorado.gg/api/v1/currency-management/me/offers/abc"),
+    ("TopUp", "https://www.eldorado.gg/api/predefinedOffersUser/me/abc"),
+    ("GiftCard", "https://www.eldorado.gg/api/predefinedOffersUser/me/abc"),
+])
+def test_delete_url_per_offer_type(otype, expected):
+    assert writer._delete_url_for_category(otype, "abc") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("otype, expected", [
+    ("Currency", "https://www.eldorado.gg/api/v1/currency-management/me/offers"),
+    ("TopUp", "https://www.eldorado.gg/api/predefinedOffers/"),
+    ("GiftCard", "https://www.eldorado.gg/api/predefinedOffers/"),
+])
+async def test_create_url_per_offer_type(otype, expected):
+    client = AsyncMock()
+    client.post.return_value = FakeResponse(201, _json={"id": "n"})
+    offer = make_offer()
+    offer.offer_type = offer.category = otype
+
+    await writer._post_new_offer(client, offer, Decimal("1"), 10, 1)
+
+    assert client.post.call_args.args[0] == expected

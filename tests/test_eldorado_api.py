@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from eldorado_api import build_compare_url_from_sheet, filter_competitors  # noqa: E402
@@ -220,3 +222,24 @@ def test_compare_url_uses_values_list_when_value_key_missing():
     attrs = [{"id": "path-of-exile-orbs", "values": [{"id": "divine-orb"}], "type": "Select"}]
     url = build_compare_url_from_sheet("https://www.eldorado.gg/path-of-exile/og/abc", "2", "Currency", [], attrs)
     assert "path-of-exile-orbs=divine-orb" in url
+
+
+# --- 2026-12-17: Eldorado chặn route predefinedOffers* cho lệnh GHI offer Currency ---
+
+
+def test_currency_write_urls_use_currency_management_routes():
+    from eldorado_api import get_api_urls
+
+    urls = get_api_urls("abc", "Currency")
+    assert urls.detail == "https://www.eldorado.gg/api/predefinedOffers/abc"
+    assert urls.update == "https://www.eldorado.gg/api/v1/currency-management/me/offers/abc"
+    assert urls.change == "https://www.eldorado.gg/api/v1/currency-management/me/offers/abc/change-price"
+
+
+@pytest.mark.parametrize("offer_type", ["TopUp", "GiftCard"])
+def test_topup_giftcard_write_urls_stay_on_predefined_routes(offer_type):
+    from eldorado_api import get_api_urls
+
+    urls = get_api_urls("abc", offer_type)
+    assert urls.update == "https://www.eldorado.gg/api/predefinedOffers/abc/details"
+    assert urls.change == "https://www.eldorado.gg/api/predefinedOffersUser/me/abc/changePrice"
